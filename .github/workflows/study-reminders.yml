@@ -1,0 +1,29 @@
+name: Study deadline reminders
+
+on:
+  schedule:
+    - cron: "30 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: study-deadline-reminders
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Send reminders for upcoming study deadlines
+        env:
+          STUDY_TASKS_JSON: ${{ secrets.STUDY_TASKS_JSON }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REMINDER_WINDOW_HOURS: ${{ vars.REMINDER_WINDOW_HOURS || '48' }}
+        run: python scripts/send_study_reminders.py
