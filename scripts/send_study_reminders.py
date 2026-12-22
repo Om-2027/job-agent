@@ -1,5 +1,8 @@
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from job_agent.reminders import send_due_task_reminders
 
