@@ -4,7 +4,11 @@ from datetime import datetime, time, timezone
 import streamlit as st
 
 from job_agent.core import rank_chunks, score_match
-from job_agent.discovery import fetch_greenhouse_jobs
+from job_agent.discovery import (
+    fetch_ashby_jobs,
+    fetch_greenhouse_jobs,
+    fetch_lever_jobs,
+)
 from job_agent.llm import generate_grounded_answer
 from job_agent.store import Store
 
@@ -75,39 +79,128 @@ jobs_tab, assistant_tab, setup_tab = st.tabs(
 )
 
 with jobs_tab:
-    st.subheader("Discover jobs from Greenhouse public boards")
+    st.subheader("Stage 1: discover jobs from public ATS boards")
     st.caption(
-        "Enter board identifiers you are authorized to use. This feature uses "
-        "Greenhouse's public job-board feed; it does not crawl Google or LinkedIn."
+        "Use the public Greenhouse, Lever, or Ashby job-board feed. "
+        "Google/LinkedIn links can be added manually below; this app does not "
+        "scrape their pages or discover unknown portals automatically."
+    )
+    provider = st.selectbox(
+        "Public job board",
+        ["Greenhouse", "Lever", "Ashby"],
     )
     board_input = st.text_input(
-        "Greenhouse board slugs (comma-separated)",
-        placeholder="exampleco, anothercompany",
+        "Board/site slug",
+        placeholder="Use the slug from the employer's hosted job-board URL",
+    )
+    lever_region = (
+        st.selectbox("Lever region", ["global", "eu"])
+        if provider == "Lever"
+        else "global"
     )
     if st.button("Discover jobs"):
-        boards = [value.strip() for value in board_input.split(",") if value.strip()]
-        if not boards:
-            st.warning("Enter at least one Greenhouse board slug.")
+        if not board_input.strip():
+            st.warning("Enter a board or site slug.")
         else:
-            discovered = []
-            errors = []
-            for board in boards:
-                try:
-                    discovered.extend(fetch_greenhouse_jobs(board))
-                except (RuntimeError, ValueError) as error:
-                    errors.append(f"{board}: {error}")
-            if discovered:
+            try:
+                if provider == "Greenhouse":
+                    discovered = fetch_greenhouse_jobs(board_input.strip())
+                elif provider == "Lever":
+                    discovered = fetch_lever_jobs(
+                        board_input.strip(), region=lever_region
+                    )
+                else:
+                    discovered = fetch_ashby_jobs(board_input.strip())
                 store.upsert_jobs(discovered)
-                st.success(f"Added or refreshed {len(discovered)} jobs.")
-            for error in errors:
-                st.error(error)
+                st.success(
+                    f"Added or refreshed {len(discovered)} jobs and queued "
+                    "their application links."
+                )
+            except (RuntimeError, ValueError) as error:
+                st.error(str(error))
 
-    sources = store.list_sources()
-    resumes = [source for source in sources if source["name"] == "Resume"]
-    resume = resumes[0]["content"] if resumes else ""
+    st.markdown("#### Add a job URL to the application queue")
+    st.caption(
+        "Paste a job link from Google, LinkedIn, or another source. URLs are "
+        "stored but not fetched automatically. Unknown portals are marked for review."
+    )
+    with st.form("manual_job_link_form", clear_on_submit=True):
+        manual_job_url = st.text_input("Job URL", placeholder="https://...")
+        manual_job_title = st.text_input("Job title (optional)")
+        add_job_link = st.form_submit_button("Add URL to queue")
+    if add_job_link:
+        try:
+            queued_link, created = store.add_job_link(
+                manual_job_url,
+                source="manual link",
+                title=manual_job_title,
+            )
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            if created:
+                st.success(
+                    f"Queued {queued_link['portal']} link as "
+                    f"{queued_link['status']}."
+                )
+            else:
+                st.info("That URL is already in the queue.")
+
+    queued_links = store.list_job_queue()
+    if queued_links:
+        st.subheader("Stage 2: application review queue")
+        st.caption(
+            "The queue currently organizes links and review status. It does not "
+            "fill or submit application forms."
+        )
+        for queued_link in queued_links:
+            heading = queued_link["title"] or queued_link["url"]
+            queue_status_options = [
+                "queued",
+                "needs_review",
+                "reviewed",
+                "applied",
+                "dismissed",
+            ]
+            queue_status_index = (
+                queue_status_options.index(queued_link["status"])
+                if queued_link["status"] in queue_status_options
+                else 0
+            )
+            with st.expander(
+                f"{heading} — {queued_link['portal']} — {queued_link['status']}"
+            ):
+                st.write(f"**Source:** {queued_link['source']}")
+                st.link_button("Open job application page", queued_link["url"])
+                if queued_link["portal"] == "unknown":
+                    st.warning(
+                        "This portal has no verified adapter. Review it manually; "
+                        "the app will not crawl it."
+                    )
+                with st.form(f"queue_item_{queued_link['id']}"):
+                    queue_status = st.selectbox(
+                        "Queue status",
+                        queue_status_options,
+                        index=queue_status_index,
+                        key=f"queue_status_{queued_link['id']}",
+                    )
+                    queue_notes = st.text_input(
+                        "Queue notes",
+                        value=queued_link["notes"],
+                        key=f"queue_notes_{queued_link['id']}",
+                    )
+                    if st.form_submit_button("Save queue update"):
+                        store.update_job_queue(
+                            queued_link["id"], queue_status, queue_notes
+                        )
+                        st.success("Queue update saved.")
+
+    st.subheader("Job matches")
     tracked_jobs = store.list_jobs()
     if tracked_jobs:
-        st.subheader("Tracked jobs")
+        sources = store.list_sources()
+        resumes = [source for source in sources if source["name"] == "Resume"]
+        resume = resumes[0]["content"] if resumes else ""
         for job in tracked_jobs:
             score, matched, missing = score_match(resume, job["description"])
             title = (
@@ -147,7 +240,7 @@ with jobs_tab:
                         store.update_application(job["id"], status, notes)
                         st.success("Tracking update saved.")
     else:
-        st.info("No tracked jobs yet. Add a Greenhouse board above to get started.")
+        st.info("No tracked jobs yet. Choose a public board above to discover jobs.")
 
 with assistant_tab:
     st.subheader("Study tasks and deadlines")

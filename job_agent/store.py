@@ -2,6 +2,8 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from job_agent.discovery import identify_job_portal, validate_public_job_url
+
 
 DEFAULT_DB_PATH = Path("data/job_agent.sqlite3")
 
@@ -45,6 +47,17 @@ class Store:
                 status TEXT NOT NULL DEFAULT 'open',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS job_queue (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                portal TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         self.connection.execute("PRAGMA foreign_keys = ON")
@@ -78,6 +91,7 @@ class Store:
     def upsert_jobs(self, jobs):
         with self.connection:
             for job in jobs:
+                job_url = validate_public_job_url(job["url"])
                 self.connection.execute(
                     """
                     INSERT INTO jobs (id, board, title, company, location, url, description)
@@ -102,6 +116,79 @@ class Store:
                     "INSERT OR IGNORE INTO applications (job_id) VALUES (?)",
                     (job["id"],),
                 )
+                self.connection.execute(
+                    """
+                    INSERT OR IGNORE INTO job_queue (url, portal, source, title, status)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_url,
+                        identify_job_portal(job_url),
+                        job["board"],
+                        job["title"],
+                        (
+                            "queued"
+                            if identify_job_portal(job_url) != "unknown"
+                            else "needs_review"
+                        ),
+                    ),
+                )
+
+    def add_job_link(self, url, source="manual", title=""):
+        job_url = validate_public_job_url(url)
+        portal = identify_job_portal(job_url)
+        status = "queued" if portal != "unknown" else "needs_review"
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT OR IGNORE INTO job_queue (url, portal, source, title, status)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (job_url, portal, source.strip(), title.strip(), status),
+            )
+        queued = self.connection.execute(
+            "SELECT * FROM job_queue WHERE url = ?", (job_url,)
+        ).fetchone()
+        if cursor.rowcount == 0:
+            return dict(queued), False
+        return dict(queued), True
+
+    def list_job_queue(self):
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                """
+                SELECT id, url, portal, source, title, status, notes, created_at, updated_at
+                FROM job_queue
+                ORDER BY CASE status WHEN 'queued' THEN 0
+                                     WHEN 'needs_review' THEN 1
+                                     ELSE 2 END,
+                         created_at DESC
+                """
+            )
+        ]
+
+    def update_job_queue(self, queue_id, status, notes=""):
+        allowed_statuses = {
+            "queued",
+            "needs_review",
+            "reviewed",
+            "applied",
+            "dismissed",
+        }
+        if status not in allowed_statuses:
+            raise ValueError(f"status must be one of {sorted(allowed_statuses)}")
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE job_queue
+                SET status = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (status, notes.strip(), queue_id),
+            )
+        if cursor.rowcount == 0:
+            raise ValueError(f"Queued job {queue_id} does not exist")
 
     def list_jobs(self):
         return [

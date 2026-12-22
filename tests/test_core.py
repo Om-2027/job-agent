@@ -1,11 +1,21 @@
+import importlib.util
 import json
+import os
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
 from job_agent.core import rank_chunks, score_match, split_into_chunks
-from job_agent.discovery import fetch_greenhouse_jobs
+from job_agent.discovery import (
+    fetch_ashby_jobs,
+    fetch_greenhouse_jobs,
+    fetch_lever_jobs,
+    identify_job_portal,
+    validate_public_job_url,
+)
 from job_agent.reminders import due_for_reminder
 from job_agent.store import Store
 
@@ -67,6 +77,80 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid job"):
                 fetch_greenhouse_jobs("acme")
 
+    def test_lever_response_is_normalized(self):
+        payload = [
+            {
+                "id": "abc123",
+                "text": "Data Engineer",
+                "categories": {"location": "Remote"},
+                "hostedUrl": "https://jobs.lever.co/acme/abc123",
+                "descriptionPlain": "Build data pipelines.",
+            }
+        ]
+
+        class FakeResponse(BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        with patch(
+            "job_agent.discovery.urlopen",
+            return_value=FakeResponse(json.dumps(payload).encode()),
+        ):
+            result = fetch_lever_jobs("acme", region="eu")
+
+        self.assertEqual(result[0]["id"], "lever:acme:abc123")
+        self.assertEqual(result[0]["location"], "Remote")
+        self.assertEqual(result[0]["description"], "Build data pipelines.")
+
+    def test_ashby_response_is_normalized(self):
+        payload = {
+            "jobs": [
+                {
+                    "title": "Product Designer",
+                    "location": "Hybrid",
+                    "jobUrl": "https://jobs.ashbyhq.com/acme/123",
+                    "applyUrl": "https://jobs.ashbyhq.com/acme/123/application",
+                    "descriptionPlain": "Design product experiences.",
+                }
+            ]
+        }
+
+        class FakeResponse(BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        with patch(
+            "job_agent.discovery.urlopen",
+            return_value=FakeResponse(json.dumps(payload).encode()),
+        ):
+            result = fetch_ashby_jobs("acme")
+
+        self.assertEqual(result[0]["url"], payload["jobs"][0]["applyUrl"])
+        self.assertEqual(result[0]["location"], "Hybrid")
+
+    def test_job_urls_require_https_and_detect_known_portals(self):
+        self.assertEqual(
+            identify_job_portal("https://jobs.lever.co/acme/123"), "lever"
+        )
+        self.assertEqual(
+            identify_job_portal("https://jobs.ashbyhq.com/acme/123"), "ashby"
+        )
+        self.assertEqual(
+            identify_job_portal("https://jobs.example.com/123"), "unknown"
+        )
+        with self.assertRaises(ValueError):
+            validate_public_job_url("http://jobs.lever.co/acme/123")
+        with self.assertRaises(ValueError):
+            validate_public_job_url("https://localhost/apply")
+        with self.assertRaises(ValueError):
+            validate_public_job_url("https://127.0.0.1/apply")
+
     def test_greenhouse_response_is_normalized(self):
         payload = {
             "jobs": [
@@ -97,7 +181,7 @@ class CoreTests(unittest.TestCase):
 
         self.assertEqual(result[0]["id"], "greenhouse:acme:123")
         self.assertEqual(result[0]["location"], "Remote")
-        self.assertEqual(result[0]["description"], " Python and SQL ")
+        self.assertEqual(result[0]["description"], "Python and SQL")
 
     def test_store_tracks_jobs_and_application_status(self):
         store = Store(":memory:")
@@ -110,7 +194,7 @@ class CoreTests(unittest.TestCase):
                         "title": "Engineer",
                         "company": "acme",
                         "location": "Remote",
-                        "url": "https://example.com/job",
+                        "url": "https://boards.greenhouse.io/acme/jobs/123",
                         "description": "Python engineer",
                     }
                 ]
@@ -119,6 +203,9 @@ class CoreTests(unittest.TestCase):
             job = store.list_jobs()[0]
             self.assertEqual(job["status"], "reviewed")
             self.assertEqual(job["notes"], "Check role")
+            queue_item = store.list_job_queue()[0]
+            self.assertEqual(queue_item["portal"], "greenhouse")
+            self.assertEqual(queue_item["status"], "queued")
             with self.assertRaises(ValueError):
                 store.update_application(job["id"], "auto-submit")
         finally:
@@ -137,6 +224,35 @@ class CoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_job_queue_flags_unknown_portals_and_preserves_review_state(self):
+        store = Store(":memory:")
+        try:
+            lever_link, created = store.add_job_link(
+                "https://jobs.lever.co/acme/123", title="Engineer"
+            )
+            self.assertTrue(created)
+            self.assertEqual(lever_link["portal"], "lever")
+            self.assertEqual(lever_link["status"], "queued")
+
+            unknown_link, _ = store.add_job_link(
+                "https://jobs.example.com/roles/1", source="manual"
+            )
+            self.assertEqual(unknown_link["status"], "needs_review")
+            duplicate, created_again = store.add_job_link(
+                "https://jobs.lever.co/acme/123"
+            )
+            self.assertFalse(created_again)
+            self.assertEqual(duplicate["id"], lever_link["id"])
+            with self.assertRaises(ValueError):
+                store.add_job_link("http://jobs.example.com/roles/1")
+
+            store.update_job_queue(lever_link["id"], "reviewed", "Looks relevant")
+            queued = {item["id"]: item for item in store.list_job_queue()}
+            self.assertEqual(queued[lever_link["id"]]["status"], "reviewed")
+            self.assertEqual(queued[lever_link["id"]]["notes"], "Looks relevant")
+        finally:
+            store.close()
+
     def test_reminders_include_due_soon_open_tasks_only(self):
         now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
         tasks = [
@@ -150,6 +266,25 @@ class CoreTests(unittest.TestCase):
         ]
         due = due_for_reminder(tasks, now=now)
         self.assertEqual([task["title"] for task, _ in due], ["Due soon"])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("streamlit"),
+    "Streamlit is installed in CI for the app smoke test",
+)
+class StreamlitAppSmokeTests(unittest.TestCase):
+    def test_app_renders_without_runtime_errors(self):
+        from streamlit.testing.v1 import AppTest
+
+        app_path = Path(__file__).resolve().parents[1] / "app.py"
+        original_directory = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as temporary_directory:
+                os.chdir(temporary_directory)
+                result = AppTest.from_file(str(app_path)).run()
+        finally:
+            os.chdir(original_directory)
+        self.assertFalse(result.exception)
 
 
 if __name__ == "__main__":

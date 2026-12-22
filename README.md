@@ -13,11 +13,14 @@ OpenAI answer generation uses only the excerpts you explicitly choose to send.
 - Retrieval-augmented question flow that shows the source excerpts and
   citations. Optional generated answers are grounded in retrieved excerpts.
 - A local study-task list, plus an optional daily reminder workflow.
-- Discovery from named Greenhouse public job boards, plus application tracking.
+- Discovery from named Greenhouse, Lever, and Ashby public job boards, plus a
+  local queue for links you add manually.
 - Optional daily GitHub Actions job discovery and new-match notifications using
   ntfy.sh.
 - No automatic application submission, stealth browser behavior, CAPTCHA/OTP
   bypass, or scraping of Google/LinkedIn. Review listings and apply yourself.
+- Unknown portal URLs are queued for manual review and are never crawled
+  automatically.
 
 The basic match score is keyword coverage, not a hiring prediction. The
 retriever uses local TF-IDF ranking, not a vector embedding model.
@@ -51,6 +54,25 @@ opt-in box, and click **Generate cited answer**. Only the question and retrieved
 excerpts are sent to the OpenAI API. The model and API key are not stored in
 this repository. The default model is `gpt-4o-mini`; override it with
 `OPENAI_MODEL` if needed.
+
+## Public job-board discovery and URL queue
+
+The app can fetch published listings from named Greenhouse, Lever, and Ashby
+public job boards. Enter the board/site slug in the app. It adds the resulting
+jobs to the local job list and application URL queue.
+
+Links found through Google, LinkedIn, or another source can be pasted into the
+queue manually. They are stored as links only; the app does not crawl or
+scrape those pages. Unknown portals are flagged for manual review.
+
+Google/LinkedIn integrations require authorized access to a suitable official
+API or feed. Access to an API is not guaranteed for every account. This project
+does not automate their logged-in pages or bypass their controls.
+
+The queue is stored in the local SQLite database. It is not yet a distributed
+queue shared between separate cloud and local workers, and there is not yet a
+browser-based form-filling worker. Applications must still be completed and
+submitted by you.
 
 ## Scheduled Greenhouse discovery
 
