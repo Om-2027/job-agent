@@ -83,6 +83,16 @@ and `NTFY_TOPIC` in your environment, then run:
 python scripts/discover_jobs.py
 ```
 
+For local deadline reminders, set `STUDY_TASKS_JSON` to a JSON list in your
+environment along with `NTFY_TOPIC`, then run:
+
+```powershell
+python scripts/send_study_reminders.py
+```
+
+The task deadlines must include a UTC offset. Avoid saving secrets or private
+task data in shell-history commands.
+
 ## Limitations
 
 - There is no universal crawler: sources are limited to public feeds you
