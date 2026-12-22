@@ -1,0 +1,167 @@
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+
+DEFAULT_DB_PATH = Path("data/job_agent.sqlite3")
+
+
+class Store:
+    def __init__(self, path=DEFAULT_DB_PATH):
+        self.path = Path(path)
+        if str(self.path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(str(self.path))
+        self.connection.row_factory = sqlite3.Row
+        self.connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                board TEXT NOT NULL,
+                title TEXT NOT NULL,
+                company TEXT NOT NULL,
+                location TEXT NOT NULL,
+                url TEXT NOT NULL,
+                description TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS applications (
+                job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'saved',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS study_tasks (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                due_at TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+    def add_source(self, name, content):
+        if not name.strip() or not content.strip():
+            raise ValueError("Source name and content are required")
+        cursor = self.connection.execute(
+            "INSERT INTO sources (name, content) VALUES (?, ?)",
+            (name.strip(), content.strip()),
+        )
+        self.connection.commit()
+        return cursor.lastrowid
+
+    def list_sources(self):
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                "SELECT id, name, content, created_at FROM sources ORDER BY id DESC"
+            )
+        ]
+
+    def delete_source(self, source_id):
+        self.connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+        self.connection.commit()
+
+    def upsert_jobs(self, jobs):
+        with self.connection:
+            for job in jobs:
+                self.connection.execute(
+                    """
+                    INSERT INTO jobs (id, board, title, company, location, url, description)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        board=excluded.board, title=excluded.title,
+                        company=excluded.company, location=excluded.location,
+                        url=excluded.url, description=excluded.description,
+                        updated_at=CURRENT_TIMESTAMP
+                    """,
+                    (
+                        job["id"],
+                        job["board"],
+                        job["title"],
+                        job["company"],
+                        job["location"],
+                        job["url"],
+                        job["description"],
+                    ),
+                )
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO applications (job_id) VALUES (?)",
+                    (job["id"],),
+                )
+
+    def list_jobs(self):
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                """
+                SELECT j.*, a.status, a.notes, a.updated_at AS application_updated_at
+                FROM jobs AS j
+                LEFT JOIN applications AS a ON a.job_id = j.id
+                ORDER BY j.updated_at DESC, j.title
+                """
+            )
+        ]
+
+    def update_application(self, job_id, status, notes=""):
+        allowed_statuses = {"saved", "reviewed", "applied", "rejected"}
+        if status not in allowed_statuses:
+            raise ValueError(f"status must be one of {sorted(allowed_statuses)}")
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO applications (job_id, status, notes)
+                VALUES (?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    status=excluded.status, notes=excluded.notes,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (job_id, status, notes.strip()),
+            )
+
+    def add_study_task(self, title, due_at, details=""):
+        if not title.strip():
+            raise ValueError("Task title is required")
+        try:
+            parsed_due_at = datetime.fromisoformat(due_at)
+        except ValueError as error:
+            raise ValueError("Deadline must be an ISO 8601 date and time") from error
+        if parsed_due_at.tzinfo is None or parsed_due_at.utcoffset() is None:
+            raise ValueError("Deadline must include a timezone offset")
+        cursor = self.connection.execute(
+            "INSERT INTO study_tasks (title, due_at, details) VALUES (?, ?, ?)",
+            (title.strip(), parsed_due_at.isoformat(), details.strip()),
+        )
+        self.connection.commit()
+        return cursor.lastrowid
+
+    def list_study_tasks(self):
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                """
+                SELECT id, title, due_at, details, status, created_at
+                FROM study_tasks
+                ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, due_at
+                """
+            )
+        ]
+
+    def complete_study_task(self, task_id):
+        self.connection.execute(
+            "UPDATE study_tasks SET status = 'done' WHERE id = ?", (task_id,)
+        )
+        self.connection.commit()

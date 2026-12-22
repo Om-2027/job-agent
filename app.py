@@ -1,65 +1,253 @@
-import re
+import os
+from datetime import datetime, time, timezone
+
 import streamlit as st
 
-
-STOP_WORDS = {
-    "about", "after", "again", "also", "and", "are", "because", "been",
-    "before", "being", "but", "can", "could", "for", "from", "have", "into",
-    "its", "more", "most", "not", "our", "out", "over", "such", "than",
-    "that", "the", "their", "them", "then", "there", "these", "they", "this",
-    "those", "through", "under", "use", "was", "were", "what", "when",
-    "where", "which", "while", "with", "will", "within", "you", "your",
-}
+from job_agent.core import rank_chunks, score_match
+from job_agent.discovery import fetch_greenhouse_jobs
+from job_agent.llm import generate_grounded_answer
+from job_agent.store import Store
 
 
-def extract_keywords(text):
-    words = re.findall(r"[a-zA-Z][a-zA-Z+#.-]{1,}", text.lower())
-    keywords = {word.strip(".-") for word in words}
-    return {word for word in keywords if word and word not in STOP_WORDS}
-
-
-def score_match(resume, job_description):
-    job_keywords = extract_keywords(job_description)
-    if not job_keywords:
-        return 0, set(), set()
-
-    resume_keywords = extract_keywords(resume)
-    matched = job_keywords & resume_keywords
-    missing = job_keywords - resume_keywords
-    score = round(len(matched) / len(job_keywords) * 100)
-    return score, matched, missing
-
-
-st.set_page_config(page_title="JobFit Agent")
+st.set_page_config(page_title="JobFit Agent", page_icon="🎯", layout="wide")
 st.title("JobFit Agent")
-st.caption("A simple, private-by-default resume and job description matcher.")
-
-resume = st.text_area(
-    "Paste your resume",
-    height=220,
-    placeholder="Add your resume text here...",
-)
-job_description = st.text_area(
-    "Paste a job description",
-    height=220,
-    placeholder="Add the role description here...",
+st.caption(
+    "A local-first resume, job-search, and study assistant. "
+    "You review every match and submit applications yourself."
 )
 
-if st.button("Analyze match", type="primary"):
-    if not resume.strip() or not job_description.strip():
-        st.warning("Paste both your resume and a job description to get a match.")
+if "store" not in st.session_state:
+    st.session_state.store = Store()
+store = st.session_state.store
+
+with st.sidebar:
+    st.subheader("Your knowledge base")
+    st.caption(
+        "Sources are stored in a local SQLite database. Add information you "
+        "have checked; the assistant does not verify personal facts for you."
+    )
+    with st.form("resume_form", clear_on_submit=True):
+        resume_text = st.text_area("Resume text", height=180)
+        save_resume = st.form_submit_button("Save resume")
+    if save_resume:
+        if not resume_text.strip():
+            st.warning("Paste resume text before saving.")
+        else:
+            for source in store.list_sources():
+                if source["name"] == "Resume":
+                    store.delete_source(source["id"])
+            store.add_source("Resume", resume_text)
+            st.success("Resume saved on this device.")
+
+    uploads = st.file_uploader(
+        "Add verified study or profile notes (.txt or .md)",
+        type=["txt", "md"],
+        accept_multiple_files=True,
+    )
+    if uploads and st.button("Add selected notes"):
+        added = 0
+        for upload in uploads:
+            content = upload.getvalue()
+            if len(content) > 1_000_000:
+                st.error(f"{upload.name} exceeds the 1 MB per-file limit.")
+                continue
+            try:
+                decoded = content.decode("utf-8")
+            except UnicodeDecodeError:
+                st.error(f"{upload.name} must be a UTF-8 text file.")
+                continue
+            store.add_source(upload.name, decoded)
+            added += 1
+        if added:
+            st.success(f"Added {added} note(s) to the local knowledge base.")
+
+    saved_sources = store.list_sources()
+    if saved_sources:
+        with st.expander(f"Saved sources ({len(saved_sources)})"):
+            for source in saved_sources:
+                st.write(f"**{source['name']}**")
+                if st.button("Remove", key=f"delete_source_{source['id']}"):
+                    store.delete_source(source["id"])
+                    st.rerun()
+
+jobs_tab, assistant_tab, setup_tab = st.tabs(
+    ["Job discovery & tracking", "Study assistant", "Notifications setup"]
+)
+
+with jobs_tab:
+    st.subheader("Discover jobs from Greenhouse public boards")
+    st.caption(
+        "Enter board identifiers you are authorized to use. This feature uses "
+        "Greenhouse's public job-board feed; it does not crawl Google or LinkedIn."
+    )
+    board_input = st.text_input(
+        "Greenhouse board slugs (comma-separated)",
+        placeholder="exampleco, anothercompany",
+    )
+    if st.button("Discover jobs"):
+        boards = [value.strip() for value in board_input.split(",") if value.strip()]
+        if not boards:
+            st.warning("Enter at least one Greenhouse board slug.")
+        else:
+            discovered = []
+            errors = []
+            for board in boards:
+                try:
+                    discovered.extend(fetch_greenhouse_jobs(board))
+                except (RuntimeError, ValueError) as error:
+                    errors.append(f"{board}: {error}")
+            if discovered:
+                store.upsert_jobs(discovered)
+                st.success(f"Added or refreshed {len(discovered)} jobs.")
+            for error in errors:
+                st.error(error)
+
+    sources = store.list_sources()
+    resumes = [source for source in sources if source["name"] == "Resume"]
+    resume = resumes[0]["content"] if resumes else ""
+    tracked_jobs = store.list_jobs()
+    if tracked_jobs:
+        st.subheader("Tracked jobs")
+        for job in tracked_jobs:
+            score, matched, missing = score_match(resume, job["description"])
+            title = (
+                f"{job['title']} — {job['company']} "
+                f"({score}% keyword match)"
+            )
+            with st.expander(title):
+                st.write(f"**Location:** {job['location']}")
+                st.write(f"**Status:** {job['status'] or 'saved'}")
+                st.write(
+                    "**Matched keywords:** "
+                    + (", ".join(sorted(matched)) if matched else "None found")
+                )
+                st.write(
+                    "**Other role keywords:** "
+                    + (", ".join(sorted(missing)) if missing else "None")
+                )
+                if job["url"]:
+                    st.link_button("Open application page", job["url"])
+                with st.form(f"application_{job['id']}"):
+                    status = st.selectbox(
+                        "Application status",
+                        ["saved", "reviewed", "applied", "rejected"],
+                        index=(
+                            ["saved", "reviewed", "applied", "rejected"].index(
+                                job["status"]
+                            )
+                            if job["status"] in ["saved", "reviewed", "applied", "rejected"]
+                            else 0
+                        ),
+                        key=f"status_{job['id']}",
+                    )
+                    notes = st.text_input(
+                        "Notes", value=job["notes"], key=f"notes_{job['id']}"
+                    )
+                    if st.form_submit_button("Save tracking update"):
+                        store.update_application(job["id"], status, notes)
+                        st.success("Tracking update saved.")
     else:
-        score, matched, missing = score_match(resume, job_description)
-        st.subheader("Keyword match")
-        st.metric("Role keyword coverage", f"{score}%")
-        st.caption(
-            "This is a basic keyword overlap estimate, not a hiring prediction."
-        )
+        st.info("No tracked jobs yet. Add a Greenhouse board above to get started.")
 
-        left, right = st.columns(2)
-        with left:
-            st.markdown("**Keywords found in your resume**")
-            st.write(", ".join(sorted(matched)) if matched else "No overlapping keywords found.")
-        with right:
-            st.markdown("**Keywords to consider addressing**")
-            st.write(", ".join(sorted(missing)) if missing else "All detected role keywords were found.")
+with assistant_tab:
+    st.subheader("Study tasks and deadlines")
+    with st.form("study_task_form", clear_on_submit=True):
+        task_title = st.text_input("Task title")
+        due_date = st.date_input(
+            "Deadline date (UTC)",
+            value=datetime.now(timezone.utc).date(),
+        )
+        task_details = st.text_input("Task details (optional)")
+        add_task = st.form_submit_button("Add study task")
+    if add_task:
+        if not task_title.strip():
+            st.warning("Enter a task title.")
+        else:
+            due_at = datetime.combine(
+                due_date, time(hour=23, minute=59), tzinfo=timezone.utc
+            )
+            store.add_study_task(task_title, due_at.isoformat(), task_details)
+            st.success("Study task saved locally.")
+
+    tasks = store.list_study_tasks()
+    if tasks:
+        st.markdown("**Upcoming and completed tasks**")
+        for task in tasks:
+            due_label = task["due_at"].replace("T", " ")
+            label = f"{task['title']} — {due_label} UTC — {task['status']}"
+            with st.expander(label):
+                st.write(label)
+                if task["details"]:
+                    st.caption(task["details"])
+                if task["status"] == "open" and st.button(
+                    "Mark complete", key=f"complete_task_{task['id']}"
+                ):
+                    store.complete_study_task(task["id"])
+                    st.rerun()
+
+    st.subheader("Ask your saved study and profile notes")
+    st.caption(
+        "Retrieval ranks your saved text and displays source citations. "
+        "No information is sent to an LLM unless you opt in below."
+    )
+    question = st.text_input(
+        "Question",
+        placeholder="When does my semester start? What topics should I revise?",
+    )
+    send_to_llm = st.checkbox(
+        "Send the question and retrieved excerpts to the OpenAI API to draft an answer",
+        value=False,
+    )
+    if st.button("Search knowledge base"):
+        if not question.strip():
+            st.warning("Enter a question first.")
+        else:
+            results = rank_chunks(question, store.list_sources())
+            st.session_state.retrieved_results = results
+            st.session_state.retrieved_question = question
+            if not results:
+                st.info("No relevant source text found. Add notes in the sidebar.")
+
+    results = st.session_state.get("retrieved_results", [])
+    for item in results:
+        st.markdown(f"**Source:** {item['citation']}")
+        st.write(item["text"])
+
+    if results and send_to_llm and st.button("Generate cited answer"):
+        try:
+            answer = generate_grounded_answer(
+                st.session_state.get("retrieved_question", question), results
+            )
+        except RuntimeError as error:
+            st.error(str(error))
+        else:
+            st.markdown("### Answer")
+            st.write(answer)
+
+with setup_tab:
+    st.subheader("Optional scheduled match notifications")
+    st.markdown(
+        """
+        The repository includes daily GitHub Actions workflows for Greenhouse
+        job discovery and study-deadline reminders. Configure the repository
+        secrets `JOB_BOARDS`, `RESUME_TEXT`, `STUDY_TASKS_JSON`, and
+        `NTFY_TOPIC`, then enable Actions. Set `MATCH_THRESHOLD` and
+        `REMINDER_WINDOW_HOURS` as repository variables if you want to change
+        the defaults (35% keyword coverage and 48 hours).
+
+        The cloud workflows use the configured GitHub secrets; they do not
+        read the local SQLite database used by this app.
+        Keep resume text only in an encrypted GitHub Actions secret—not in a
+        workflow file, commit, or log. For stronger privacy, run the discovery
+        script locally instead. Store task details only in the encrypted
+        `STUDY_TASKS_JSON` secret. GitHub-hosted reminders run daily at a fixed
+        UTC time; a private ntfy topic is needed for alerts.
+        """
+    )
+    st.code(
+        "OPENAI_API_KEY=your-key  # optional; only used after opting in above",
+        language="text",
+    )
+    st.caption(
+        f"LLM API key configured: {'yes' if os.environ.get('OPENAI_API_KEY') else 'no'}"
+    )
