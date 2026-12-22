@@ -9,6 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from job_agent.core import rank_chunks, score_match, split_into_chunks
+from job_agent.browser_assistant import (
+    fill_supported_fields,
+    profile_key_for_field,
+)
 from job_agent.discovery import (
     fetch_ashby_jobs,
     fetch_greenhouse_jobs,
@@ -252,6 +256,128 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(queued[lever_link["id"]]["notes"], "Looks relevant")
         finally:
             store.close()
+
+    def test_applicant_profile_is_saved_locally(self):
+        store = Store(":memory:")
+        try:
+            store.save_applicant_profile(
+                "Ada",
+                "Lovelace",
+                "ada@example.com",
+                "+1 555 0100",
+                "London",
+                "https://www.linkedin.com/in/ada",
+                "https://ada.example.com",
+            )
+            profile = store.get_applicant_profile()
+            self.assertEqual(profile["full_name"], "Ada Lovelace")
+            self.assertEqual(profile["email"], "ada@example.com")
+            self.assertEqual(profile["city"], "London")
+            with self.assertRaises(ValueError):
+                store.save_applicant_profile(linkedin_url="http://linkedin.com/in/ada")
+        finally:
+            store.close()
+
+    def test_profile_field_matching_is_conservative(self):
+        supported_fields = [
+            ({"type": "text", "label": "First name"}, "first_name"),
+            ({"type": "text", "autocomplete": "family-name"}, "last_name"),
+            ({"type": "text", "label": "Full name"}, "full_name"),
+            ({"type": "email", "label": "Email address"}, "email"),
+            ({"type": "tel", "label": "Telephone"}, "phone"),
+            ({"type": "text", "label": "City"}, "city"),
+            (
+                {"type": "url", "label": "LinkedIn profile"},
+                "linkedin_url",
+            ),
+            (
+                {"type": "url", "label": "Portfolio website"},
+                "website_url",
+            ),
+        ]
+        for field, expected_key in supported_fields:
+            with self.subTest(field=field):
+                self.assertEqual(profile_key_for_field(field), expected_key)
+
+        unsupported_fields = [
+            {"type": "checkbox", "label": "I agree to the terms"},
+            {"type": "password", "label": "Password"},
+            {"type": "text", "label": "Are you authorized to work?"},
+            {"type": "text", "label": "Do you require sponsorship?"},
+            {"type": "text", "label": "Describe your experience"},
+            {"type": "email", "placeholder": "Email"},
+        ]
+        for field in unsupported_fields:
+            with self.subTest(field=field):
+                self.assertIsNone(profile_key_for_field(field))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("playwright"),
+        "Playwright is installed in CI for the autofill unit test",
+    )
+    def test_autofill_uses_profile_values_and_preserves_existing_fields(self):
+        class FakeElement:
+            def __init__(self, attributes, value=""):
+                self.attributes = attributes
+                self.value = value
+                self.filled_value = None
+
+            def is_visible(self):
+                return True
+
+            def is_disabled(self):
+                return False
+
+            def evaluate(self, _script):
+                return self.attributes
+
+            def input_value(self):
+                return self.value
+
+            def fill(self, value):
+                self.filled_value = value
+
+        class FakeLocator:
+            def __init__(self, elements):
+                self.elements = elements
+
+            def count(self):
+                return len(self.elements)
+
+            def nth(self, index):
+                return self.elements[index]
+
+        class FakePage:
+            def __init__(self, elements):
+                self.elements = elements
+
+            def locator(self, _selector):
+                return FakeLocator(self.elements)
+
+        first_name = FakeElement(
+            {"type": "text", "label": "First name"}
+        )
+        existing_email = FakeElement(
+            {"type": "email", "label": "Email"}, value="old@example.com"
+        )
+        checkbox = FakeElement(
+            {"type": "checkbox", "label": "I agree to the terms"}
+        )
+        page = FakePage([first_name, existing_email, checkbox])
+
+        result = fill_supported_fields(
+            page,
+            {
+                "first_name": "Ada",
+                "email": "ada@example.com",
+            },
+        )
+
+        self.assertEqual(first_name.filled_value, "Ada")
+        self.assertIsNone(existing_email.filled_value)
+        self.assertIsNone(checkbox.filled_value)
+        self.assertEqual(result["filled"], ["First name"])
+        self.assertEqual(result["skipped_existing"], 1)
 
     def test_reminders_include_due_soon_open_tasks_only(self):
         now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)

@@ -3,6 +3,7 @@ from datetime import datetime, time, timezone
 
 import streamlit as st
 
+from job_agent.browser_assistant import BrowserAssistant, SUPPORTED_PORTALS
 from job_agent.core import rank_chunks, score_match
 from job_agent.discovery import (
     fetch_ashby_jobs,
@@ -23,6 +24,8 @@ st.caption(
 if "store" not in st.session_state:
     st.session_state.store = Store()
 store = st.session_state.store
+if "browser_assistant" not in st.session_state:
+    st.session_state.browser_assistant = None
 
 with st.sidebar:
     st.subheader("Your knowledge base")
@@ -73,6 +76,45 @@ with st.sidebar:
                 if st.button("Remove", key=f"delete_source_{source['id']}"):
                     store.delete_source(source["id"])
                     st.rerun()
+
+    profile = store.get_applicant_profile()
+    with st.expander("Local application profile"):
+        st.caption(
+            "Saved only in this device's SQLite database. These values are not "
+            "sent to an LLM or website until you choose to fill matching fields. "
+            "The database is not encrypted by this app."
+        )
+        with st.form("applicant_profile_form"):
+            first_name = st.text_input(
+                "First name", value=profile["first_name"]
+            )
+            last_name = st.text_input("Last name", value=profile["last_name"])
+            email = st.text_input("Email", value=profile["email"])
+            phone = st.text_input("Phone", value=profile["phone"])
+            city = st.text_input("City", value=profile["city"])
+            linkedin_url = st.text_input(
+                "LinkedIn profile URL", value=profile["linkedin_url"]
+            )
+            website_url = st.text_input(
+                "Portfolio or personal website URL",
+                value=profile["website_url"],
+            )
+            save_profile = st.form_submit_button("Save application profile")
+        if save_profile:
+            try:
+                store.save_applicant_profile(
+                    first_name,
+                    last_name,
+                    email,
+                    phone,
+                    city,
+                    linkedin_url,
+                    website_url,
+                )
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.success("Application profile saved locally.")
 
 jobs_tab, assistant_tab, setup_tab = st.tabs(
     ["Job discovery & tracking", "Study assistant", "Notifications setup"]
@@ -150,8 +192,12 @@ with jobs_tab:
     if queued_links:
         st.subheader("Stage 2: application review queue")
         st.caption(
-            "The queue currently organizes links and review status. It does not "
-            "fill or submit application forms."
+            "The visible helper supports only clearly labeled profile fields on "
+            "verified Greenhouse, Lever, and Ashby pages. It never submits forms."
+        )
+        browser_assistant = st.session_state.browser_assistant
+        browser_status = (
+            browser_assistant.get_status() if browser_assistant else None
         )
         for queued_link in queued_links:
             heading = queued_link["title"] or queued_link["url"]
@@ -194,6 +240,124 @@ with jobs_tab:
                             queued_link["id"], queue_status, queue_notes
                         )
                         st.success("Queue update saved.")
+                if queued_link["portal"] in SUPPORTED_PORTALS:
+                    st.markdown("#### Visible form helper")
+                    st.caption(
+                        "Opens a normal browser without stealth behavior. Handle "
+                        "OTP/CAPTCHA yourself and use autofill only where the "
+                        "site permits it. The helper does not upload files, click "
+                        "consent boxes, answer custom questions, or submit."
+                    )
+                    helper_state = (
+                        browser_status["state"] if browser_status else None
+                    )
+                    helper_url = browser_status["url"] if browser_status else None
+                    helper_active = helper_state not in {
+                        None,
+                        "closed",
+                        "error",
+                    }
+                    same_job = helper_url == queued_link["url"]
+
+                    if helper_active and same_job:
+                        if helper_state == "open":
+                            st.success(browser_status["message"])
+                            profile = store.get_applicant_profile()
+                            if not any(
+                                profile[key]
+                                for key in (
+                                    "first_name",
+                                    "last_name",
+                                    "email",
+                                    "phone",
+                                    "city",
+                                    "linkedin_url",
+                                    "website_url",
+                                )
+                            ):
+                                st.warning(
+                                    "Save profile values before requesting autofill."
+                                )
+                            if st.button(
+                                "Fill blank supported fields",
+                                key=f"fill_fields_{queued_link['id']}",
+                                disabled=not any(
+                                    profile[key]
+                                    for key in (
+                                        "first_name",
+                                        "last_name",
+                                        "email",
+                                        "phone",
+                                        "city",
+                                        "linkedin_url",
+                                        "website_url",
+                                    )
+                                ),
+                            ):
+                                try:
+                                    browser_assistant.fill(profile)
+                                except RuntimeError as error:
+                                    st.error(str(error))
+                                else:
+                                    st.rerun()
+                        elif helper_state == "needs_review":
+                            st.warning(browser_status["message"])
+                        else:
+                            st.info(browser_status["message"])
+                        if browser_status["last_result"]:
+                            result = browser_status["last_result"]
+                            if result["filled"]:
+                                st.success(
+                                    "Filled: " + ", ".join(result["filled"])
+                                )
+                            if result["skipped_existing"]:
+                                st.info(
+                                    f"Left {result['skipped_existing']} "
+                                    "pre-filled field(s) unchanged."
+                                )
+                            for field_error in result["errors"]:
+                                st.error(
+                                    f"Could not fill {field_error['field']}: "
+                                    f"{field_error['message']}"
+                                )
+                        if st.button(
+                            "Refresh helper status",
+                            key=f"refresh_helper_{queued_link['id']}",
+                        ):
+                            st.rerun()
+                        if st.button(
+                            "Stop visible helper",
+                            key=f"stop_helper_{queued_link['id']}",
+                        ):
+                            browser_assistant.stop()
+                            st.rerun()
+                    elif helper_active:
+                        st.info(
+                            "A helper is already active for another queued URL. "
+                            "Stop it before opening this one."
+                        )
+                    else:
+                        if (
+                            browser_status
+                            and same_job
+                            and browser_status["state"] == "error"
+                        ):
+                            st.error(browser_status["message"])
+                        if st.button(
+                            "Open visible form helper",
+                            key=f"open_helper_{queued_link['id']}",
+                        ):
+                            try:
+                                browser_assistant = BrowserAssistant(
+                                    queued_link["url"], queued_link["portal"]
+                                )
+                            except ValueError as error:
+                                st.error(str(error))
+                            else:
+                                st.session_state.browser_assistant = (
+                                    browser_assistant
+                                )
+                                st.rerun()
 
     st.subheader("Job matches")
     tracked_jobs = store.list_jobs()

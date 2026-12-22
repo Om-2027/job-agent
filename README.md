@@ -17,8 +17,10 @@ OpenAI answer generation uses only the excerpts you explicitly choose to send.
   local queue for links you add manually.
 - Optional daily GitHub Actions job discovery and new-match notifications using
   ntfy.sh.
+- A visible, user-controlled form helper for blank, clearly labeled profile
+  fields on verified Greenhouse, Lever, and Ashby pages.
 - No automatic application submission, stealth browser behavior, CAPTCHA/OTP
-  bypass, or scraping of Google/LinkedIn. Review listings and apply yourself.
+  bypass, or scraping of Google/LinkedIn. Review listings and submit yourself.
 - Unknown portal URLs are queued for manual review and are never crawled
   automatically.
 
@@ -33,8 +35,12 @@ Requires Python 3.8 or newer.
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python -m playwright install chromium
 streamlit run app.py
 ```
+
+The form helper opens a visible Chromium window. Install its browser binary
+once with the command above.
 
 The Streamlit app stores its SQLite database at `data/job_agent.sqlite3`, which
 is ignored by Git. Back up the database securely if you want to preserve your
@@ -70,9 +76,17 @@ API or feed. Access to an API is not guaranteed for every account. This project
 does not automate their logged-in pages or bypass their controls.
 
 The queue is stored in the local SQLite database. It is not yet a distributed
-queue shared between separate cloud and local workers, and there is not yet a
-browser-based form-filling worker. Applications must still be completed and
-submitted by you.
+queue shared between separate cloud and local workers. The optional visible
+helper works only with verified Greenhouse, Lever, and Ashby URLs. It can fill
+blank name, email, phone, city, LinkedIn, and website fields using their
+accessible labels; it does not overwrite existing values, upload files, click
+consent boxes, answer custom questions, or submit forms.
+
+The helper is not stealth automation and does not solve or bypass OTP/CAPTCHA.
+Handle verification yourself, and use autofill only when the site permits it.
+If a site blocks automation or says not to use it, stop and continue manually.
+Profile fields are stored locally in SQLite and are not sent to an LLM.
+The database is not encrypted by this app; protect your device and backups.
 
 ## Scheduled Greenhouse discovery
 
@@ -121,7 +135,8 @@ task data in shell-history commands.
   explicitly configure and are authorized to use.
 - Google and LinkedIn pages are not scraped. Respect each service's terms and
   use official APIs or integrations where available.
-- The app does not interact with job application forms or submit applications.
+- The form helper supports only a limited set of clearly labeled profile fields
+  on verified ATS portals; all other application steps remain manual.
 - The local keyword matcher can miss synonyms and should be treated as a
   screening aid, not an assessment of candidacy.
 - The app's local task list and the scheduled workflow's secret-backed task

@@ -58,10 +58,92 @@ class Store:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS applicant_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                first_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
+                city TEXT NOT NULL DEFAULT '',
+                linkedin_url TEXT NOT NULL DEFAULT '',
+                website_url TEXT NOT NULL DEFAULT ''
+            );
             """
         )
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.commit()
+
+    def get_applicant_profile(self):
+        row = self.connection.execute(
+            """
+            SELECT first_name, last_name, email, phone, city,
+                   linkedin_url, website_url
+            FROM applicant_profile
+            WHERE id = 1
+            """
+        ).fetchone()
+        profile = (
+            dict(row)
+            if row
+            else {
+                "first_name": "",
+                "last_name": "",
+                "email": "",
+                "phone": "",
+                "city": "",
+                "linkedin_url": "",
+                "website_url": "",
+            }
+        )
+        profile["full_name"] = " ".join(
+            part for part in (profile["first_name"], profile["last_name"]) if part
+        )
+        return profile
+
+    def save_applicant_profile(
+        self,
+        first_name="",
+        last_name="",
+        email="",
+        phone="",
+        city="",
+        linkedin_url="",
+        website_url="",
+    ):
+        linkedin_url = linkedin_url.strip()
+        website_url = website_url.strip()
+        if linkedin_url:
+            validate_public_job_url(linkedin_url)
+        if website_url:
+            validate_public_job_url(website_url)
+        values = (
+            first_name.strip(),
+            last_name.strip(),
+            email.strip(),
+            phone.strip(),
+            city.strip(),
+            linkedin_url,
+            website_url,
+        )
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO applicant_profile (
+                    id, first_name, last_name, email, phone, city,
+                    linkedin_url, website_url
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    first_name=excluded.first_name,
+                    last_name=excluded.last_name,
+                    email=excluded.email,
+                    phone=excluded.phone,
+                    city=excluded.city,
+                    linkedin_url=excluded.linkedin_url,
+                    website_url=excluded.website_url
+                """,
+                values,
+            )
 
     def close(self):
         self.connection.close()
