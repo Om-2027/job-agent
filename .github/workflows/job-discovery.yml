@@ -1,0 +1,35 @@
+name: Scheduled job discovery
+
+on:
+  schedule:
+    - cron: "15 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-job-discovery
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: data/seen_jobs.json
+          key: job-state-${{ github.run_id }}
+          restore-keys: job-state-
+      - name: Discover and notify about new matches
+        env:
+          JOB_BOARDS: ${{ secrets.JOB_BOARDS }}
+          RESUME_TEXT: ${{ secrets.RESUME_TEXT }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MATCH_THRESHOLD: ${{ vars.MATCH_THRESHOLD || '35' }}
+        run: python scripts/discover_jobs.py
